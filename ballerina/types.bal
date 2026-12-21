@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/ai;
+import ballerina/ai.observe;
 import ballerina/http;
 import ballerinax/mistral;
 
@@ -236,70 +237,24 @@ type UsageInfo record {
 
 // ── Wire → normalized mapping ──────────────────────────────────────────────
 // Projects a Mistral `CompletionChunk` (the wire types above) onto the normalized
-// `ai:ChatMessageChunk` that `chatAsStream` must return. Only the subset the `ai`
-// type can hold is mapped; everything else is ignored. Token usage is not part of
-// `ai:ChatMessageChunk` and is reported to the observability span directly from the
-// wire chunk instead; see `MistralChunkIterator.recordObservations`.
+// `ai:ChatMessageChunk` that `chatAsStream` must return; see
+// `MistralChunkIterator.toAiChunk`. Token usage is not part of `ai:ChatMessageChunk`
+// and is reported to the observability span directly from the wire chunk instead.
 
-# Maps a Mistral wire chunk onto the normalized `ai:ChatMessageChunk`.
-# Forwards tool calls on every chunk (not just the first), so argument fragments
-# stream through correctly.
-#
-# + wireChunk - The parsed Mistral wire chunk
-# + return - The normalized chunk consumed by the `ai` module, or `()` when the
-# chunk carries nothing for the caller (no choices, or a delta with no content,
-# reasoning, tool calls or finish reason)
-isolated function toAiChunk(CompletionChunk wireChunk) returns ai:ChatMessageChunk? {
-    CompletionResponseStreamChoice[] choices = wireChunk.choices;
-    if choices.length() == 0 {
-        return ();
-    }
-    DeltaMessage wireDelta = choices[0].delta;
-    string|DeltaContentChunk[]? wireContent = wireDelta?.content;
-    string? content = toContentString(wireContent);
-    string? reasoning = toReasoningString(wireContent);
-
-    ai:ToolCallChunk[]? toolCalls = ();
-    DeltaToolCall[]? wireToolCalls = wireDelta?.tool_calls;
-    if wireToolCalls is DeltaToolCall[] {
-        ai:ToolCallChunk[] calls = [];
-        // Mistral omits `index` on single tool calls; fall back to the position
-        // in the array so fragments of the same call still correlate.
-        foreach int i in 0 ..< wireToolCalls.length() {
-            DeltaToolCall wireToolCall = wireToolCalls[i];
-            ai:ToolCallChunk toolCall = {index: wireToolCall?.index ?: i};
-            string? id = wireToolCall?.id;
-            if id is string {
-                toolCall.id = id;
-            }
-            DeltaFunctionCall? fn = wireToolCall?.'function;
-            if fn is DeltaFunctionCall {
-                string? name = fn?.name;
-                if name is string {
-                    toolCall.name = name;
-                }
-                string? arguments = fn?.arguments;
-                if arguments is string {
-                    toolCall.arguments = arguments;
-                }
-            }
-            calls.push(toolCall);
-        }
-        toolCalls = calls;
-    }
-
-    ai:FinishReason? finishReason = mapFinishReason(choices[0].finish_reason);
-    if content is () && reasoning is () && toolCalls is () && finishReason is () {
-        return ();
-    }
-
-    ai:ChatMessageChunk chunk = {role: ai:ASSISTANT, content, reasoning, toolCalls, finishReason};
-    string? id = wireChunk?.id;
-    if id is string {
-        chunk.id = id;
-    }
-    return chunk;
-}
+# The span of a streamed response: the chat span of `chatAsStream` or the
+# generate-content span of `generateAsStream`. Both match it structurally. It's
+# declared here because `observe:LlmSpan` doesn't expose `close` outside the `ai`
+# module.
+type StreamSpan isolated object {
+    public isolated function addResponseId(string|int id);
+    public isolated function addResponseModel(string modelName);
+    public isolated function addInputTokenCount(int count);
+    public isolated function addOutputTokenCount(int count);
+    public isolated function addFinishReason(string|string[] reason);
+    public isolated function addOutputType(observe:OutputType outputType);
+    public isolated function addOutputMessages(json messages);
+    public isolated function close(error? err = ());
+};
 
 # Flattens a streamed delta's content onto the plain answer text the `ai` chunk
 # carries. A delta is usually a bare string; when the model streams structured
@@ -361,27 +316,16 @@ isolated function toReasoningString(string|DeltaContentChunk[]? content) returns
     return found ? reasoning : ();
 }
 
-# Reports whether a wire finish reason means the generation was aborted by the
-# model. Mistral's `error` reason has no normalized equivalent - it means the
-# response is incomplete, which the caller must not mistake for a clean end of
-# stream, so `chatAsStream` fails the stream on it instead of mapping it.
-#
-# + finishReason - The finish reason from the wire chunk
-# + return - Whether the generation was aborted
-isolated function isAbortedFinishReason(string? finishReason) returns boolean =>
-    finishReason == FINISH_REASON_ERROR;
-
-# Safely maps a Mistral finish reason onto the `ai:FinishReason` enum.
+# Maps a Mistral finish reason onto the `ai:FinishReason` enum.
 #
 # Mistral's documented reasons are `stop`, `length`, `model_length`, `error` and
 # `tool_calls`. `model_length` folds into `length` (both mean the token budget
-# ran out); `error` is handled by `isAbortedFinishReason` before reaching here.
-# Absent and unrecognized reasons map to `()` rather than failing the stream, so
-# a reason added to the API later degrades to "no reason given".
+# ran out); `error` fails the stream before reaching here. Any other reason,
+# such as one added to the API later, maps to `OTHER`.
 #
 # + finishReason - The finish reason from the wire chunk
-# + return - The mapped `ai:FinishReason`, or `()` when absent/unmappable
-isolated function mapFinishReason(string? finishReason) returns ai:FinishReason? {
+# + return - The mapped `ai:FinishReason`
+isolated function mapFinishReason(string finishReason) returns ai:FinishReason {
     match finishReason {
         "stop" => {
             return ai:STOP;
@@ -396,5 +340,5 @@ isolated function mapFinishReason(string? finishReason) returns ai:FinishReason?
             return ai:CONTENT_FILTER;
         }
     }
-    return ();
+    return ai:OTHER;
 }
