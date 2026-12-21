@@ -16,17 +16,32 @@
 
 import ballerina/http;
 
+// The request body last received by the `capture` resource.
+isolated json lastStreamRequest = ();
+
+# Returns the request body last received by the `capture` resource.
+#
+# + return - The request body
+isolated function getLastStreamRequest() returns json {
+    lock {
+        return lastStreamRequest.clone();
+    }
+}
+
 # Mock Mistral AI chat completions endpoint for the streaming tests. Each resource
-# replays a fixed Server-Sent Event script so the wire shapes the provider must
-# tolerate - unknown finish reasons, `thinking` fragments, tool-call fragments,
-# malformed payloads, non-SSE error responses - can be exercised deterministically.
+# replays a fixed Server-Sent Event script, so the wire shapes the provider must
+# handle can be tested deterministically.
 service /llm on new http:Listener(8081) {
 
-    # A plain text completion: two content deltas, then a terminal chunk carrying
+    # A plain text completion. The first delta carries the role and an empty
+    # content string, as Mistral sends it; the terminal chunk carries
     # `finish_reason` and `usage`.
-    resource function post text/chat/completions(@http:Payload json payload) returns http:Response {
+    #
+    # + return - The SSE response
+    resource function post text/chat/completions() returns http:Response {
         return sseResponse([
-            chunkData({"role": "assistant", "content": "Hel"}, ()),
+            chunkData({"role": "assistant", "content": ""}, ()),
+            chunkData({"content": "Hel"}, ()),
             chunkData({"content": "lo"}, ()),
             string `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"!"},` +
                 string `"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,` +
@@ -35,50 +50,90 @@ service /llm on new http:Listener(8081) {
         ]);
     }
 
-    # A finish reason outside the set this module knows about. The chunk must still
-    # be delivered - only the `finishReason` degrades to `()`.
-    resource function post unknownfinish/chat/completions() returns http:Response {
+    # Records the request body, then answers with a short text completion.
+    #
+    # + payload - The request body
+    # + return - The SSE response
+    resource function post capture/chat/completions(@http:Payload json payload) returns http:Response {
+        lock {
+            lastStreamRequest = payload.clone();
+        }
+        return sseResponse([chunkData({"content": "ok"}, "stop"), DONE_SENTINEL]);
+    }
+
+    # Answers with the kinds of content parts the request's user message had, so a
+    # test can check that images and documents reached the request.
+    #
+    # + payload - The request body
+    # + return - The SSE response
+    resource function post contentkinds/chat/completions(@http:Payload json payload) returns http:Response|error {
+        json[] messages = check payload.messages.ensureType();
+        map<json> message = check messages[0].ensureType();
+        json[] parts = check message["content"].ensureType();
+        string[] kinds = [];
+        foreach json part in parts {
+            map<json> partMap = check part.ensureType();
+            string kind = check partMap["type"].ensureType();
+            kinds.push(kind);
+        }
+        return sseResponse([chunkData({"content": string:'join(",", ...kinds)}, "stop"), DONE_SENTINEL]);
+    }
+
+    # Text ending with the given Mistral finish reason.
+    #
+    # + reason - The finish reason to send
+    # + return - The SSE response
+    resource function post finish/[string reason]/chat/completions() returns http:Response {
         return sseResponse([
-            string `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},` +
-                string `"finish_reason":"some_future_reason"}],"usage":{"prompt_tokens":1,` +
-                string `"completion_tokens":1,"total_tokens":2}}`,
+            chunkData({"content": "partial"}, ()),
+            chunkData({"content": " answer"}, reason),
             DONE_SENTINEL
         ]);
     }
 
-    # `content_filter`, which Mistral does not document but `ai:FinishReason` models.
-    resource function post contentfilter/chat/completions() returns http:Response {
-        return sseResponse([
-            string `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},` +
-                string `"finish_reason":"content_filter"}]}`,
-            DONE_SENTINEL
-        ]);
+    # Text, then `[DONE]` without any chunk carrying a finish reason.
+    #
+    # + return - The SSE response
+    resource function post nofinish/chat/completions() returns http:Response {
+        return sseResponse([chunkData({"content": "hi"}, ()), DONE_SENTINEL]);
+    }
+
+    # The stream is cut off: text, but neither a finish reason nor `[DONE]`.
+    #
+    # + return - The SSE response
+    resource function post cutoff/chat/completions() returns http:Response {
+        return sseResponse([chunkData({"content": "Hel"}, ()), chunkData({"content": "lo"}, ())]);
+    }
+
+    # A finish reason, but the stream ends without `[DONE]`.
+    #
+    # + return - The SSE response
+    resource function post nodone/chat/completions() returns http:Response {
+        return sseResponse([chunkData({"content": "Hello"}, "stop")]);
     }
 
     # A reasoning model (`magistral-*`) streaming `thinking` fragments alongside text.
+    #
+    # + return - The SSE response
     resource function post reasoning/chat/completions() returns http:Response {
         return sseResponse([
             string `{"id":"c1","model":"magistral-small-latest","choices":[{"index":0,"delta":` +
                 string `{"content":[{"type":"thinking","thinking":[{"type":"text","text":"weighing"}]}]}}]}`,
             string `{"id":"c1","model":"magistral-small-latest","choices":[{"index":0,"delta":` +
-                string `{"content":[{"type":"text","text":"Answer"}]}}]}`,
+                string `{"content":[{"type":"text","text":"Answer"}]},"finish_reason":"stop"}]}`,
             DONE_SENTINEL
         ]);
     }
 
-    # Tool calls streamed as fragments: the name on the first chunk, argument
-    # fragments after it. The second fragment omits `index`, as Mistral does for a
-    # single tool call.
+    # One tool call streamed as fragments: the name on the first chunk, argument
+    # fragments after it. The later fragments have no `index` and no `id`.
+    #
+    # + return - The SSE response
     resource function post tools/chat/completions() returns http:Response {
         return sseResponse([
             chunkData({
                 "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "getWeather", "arguments": ""}
-                    }
+                    {"index": 0, "id": "call00001", "type": "function", "function": {"name": "getWeather", "arguments": ""}}
                 ]
             }, ()),
             chunkData({"tool_calls": [{"function": {"arguments": string `{"city":`}}]}, ()),
@@ -87,16 +142,106 @@ service /llm on new http:Listener(8081) {
         ]);
     }
 
-    # The model aborts mid-generation.
-    resource function post aborted/chat/completions() returns http:Response {
+    # Two parallel tool calls in one delta, each whole, as Mistral sends them.
+    #
+    # + return - The SSE response
+    resource function post paralleltools/chat/completions() returns http:Response {
         return sseResponse([
-            chunkData({"content": "partial"}, ()),
-            string `{"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`,
+            chunkData({
+                "tool_calls": [
+                    {"index": 0, "id": "call00001", "function": {"name": "getWeather", "arguments": string `{"city":"CMB"}`}},
+                    {"index": 1, "id": "call00002", "function": {"name": "getTime", "arguments": string `{"zone":"IST"}`}}
+                ]
+            }, ()),
+            chunkData({}, "tool_calls"),
             DONE_SENTINEL
         ]);
     }
 
+    # Two parallel tool calls whose arguments are split across events, interleaved by `index`.
+    #
+    # + return - The SSE response
+    resource function post interleavedtools/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"tool_calls": [{"index": 0, "id": "call00001", "function": {"name": "getWeather"}}]}, ()),
+            chunkData({"tool_calls": [{"index": 1, "id": "call00002", "function": {"name": "getTime"}}]}, ()),
+            chunkData({"tool_calls": [{"index": 0, "function": {"arguments": string `{"city":`}}]}, ()),
+            chunkData({"tool_calls": [{"index": 1, "function": {"arguments": string `{"zone":`}}]}, ()),
+            chunkData({"tool_calls": [{"index": 0, "function": {"arguments": string `"CMB"}`}}]}, ()),
+            chunkData({"tool_calls": [{"index": 1, "function": {"arguments": string `"IST"}`}}]}, ()),
+            chunkData({}, "tool_calls"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # Two tool calls in separate chunks, neither with an `index`.
+    #
+    # + return - The SSE response
+    resource function post unindexedtools/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"tool_calls": [{"id": "call00001", "function": {"name": "a", "arguments": "{}"}}]}, ()),
+            chunkData({"tool_calls": [{"id": "call00002", "function": {"name": "b", "arguments": "{}"}}]}, "tool_calls"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # A tool call without an id.
+    #
+    # + return - The SSE response
+    resource function post noidtool/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"tool_calls": [{"index": 0, "function": {"name": "getWeather", "arguments": "{"}}]}, ()),
+            chunkData({"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}, "tool_calls"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # Text, then a tool call, ending with `stop` rather than `tool_calls`.
+    #
+    # + return - The SSE response
+    resource function post textandtool/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"content": "Let me check."}, ()),
+            chunkData({"tool_calls": [{"index": 0, "id": "call00001", "function": {"name": "a", "arguments": "{}"}}]}, ()),
+            chunkData({}, "stop"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # The model aborts mid-generation with the `error` finish reason.
+    #
+    # + return - The SSE response
+    resource function post aborted/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"content": "partial"}, ()),
+            chunkData({}, "error"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # An error event in the middle of the stream.
+    #
+    # + return - The SSE response
+    resource function post errorevent/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"content": "partial"}, ()),
+            string `{"object":"error","message":"Service unavailable, try again","type":"internal_error","code":"3000"}`
+        ]);
+    }
+
+    # The model stops at its token limit and then reports an error.
+    #
+    # + return - The SSE response
+    resource function post lengththenerror/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({"content": "partial"}, "length"),
+            string `{"object":"error","message":"Upstream failure","type":"internal_error"}`
+        ]);
+    }
+
     # A payload that is not valid JSON, in the middle of an otherwise fine stream.
+    #
+    # + return - The SSE response
     resource function post malformed/chat/completions() returns http:Response {
         return sseResponse([
             chunkData({"content": "ok"}, ()),
@@ -105,7 +250,21 @@ service /llm on new http:Listener(8081) {
         ]);
     }
 
+    # A long answer, for closing the stream early.
+    #
+    # + return - The SSE response
+    resource function post long/chat/completions() returns http:Response {
+        string[] payloads = [];
+        foreach int i in 0 ..< 50 {
+            payloads.push(chunkData({"content": string `word${i} `}, ()));
+        }
+        payloads.push(chunkData({}, "stop"), DONE_SENTINEL);
+        return sseResponse(payloads);
+    }
+
     # A non-2xx response, which arrives as a JSON error body rather than an SSE stream.
+    #
+    # + return - The error response
     resource function post ratelimited/chat/completions() returns http:Response {
         http:Response response = new;
         response.statusCode = http:STATUS_TOO_MANY_REQUESTS;
@@ -114,6 +273,8 @@ service /llm on new http:Listener(8081) {
     }
 
     # A 200 response that is not an event stream at all.
+    #
+    # + return - The JSON response
     resource function post notastream/chat/completions() returns http:Response {
         http:Response response = new;
         response.setJsonPayload({id: "c1", choices: []});
