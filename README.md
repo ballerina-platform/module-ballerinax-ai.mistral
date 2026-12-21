@@ -11,15 +11,19 @@ This module provides a generic API for connecting with MistralAI's LLM chat comp
 ### Streaming responses
 
 Alongside `chat` and `generate`, the model provider can stream a response back as it
-is produced, so an answer can be rendered while the model is still writing it.
+is produced, so an answer can be shown while the model is still writing it. Streaming
+needs `ballerina/ai` 1.20.0 or later.
 
 `generateAsStream` streams the answer text of a prompt. Streaming produces text
-only - a partial generation is a valid value only for `string`; use `generate`
-for structured output.
+only: structured types have no valid intermediate state, so use `generate` for
+structured output. Images and documents in the prompt are sent the same way
+`generate` sends them.
 
 ```ballerina
 import ballerina/io;
 import ballerinax/ai.mistral;
+
+configurable string apiKey = ?;
 
 public function main() returns error? {
     mistral:ModelProvider model = check new (apiKey, mistral:MISTRAL_SMALL_LATEST);
@@ -32,23 +36,36 @@ public function main() returns error? {
 }
 ```
 
-`chatAsStream` gives the full chunk stream instead, for callers that need roles, tool
-calls, reasoning or finish reasons:
+`chatAsStream` gives the full chunk stream instead, for callers that need tool calls,
+reasoning or finish reasons:
 
 ```ballerina
 stream<ai:ChatMessageChunk, ai:Error?> chunks = check model->chatAsStream(messages, tools);
 check from ai:ChatMessageChunk chunk in chunks
     do {
-        io:print(chunk.content ?: "");
+        io:print(chunk?.content ?: "");
     };
 ```
 
-Reasoning models such as `magistral-small-latest` stream their chain-of-thought in
-`reasoning`, separately from the answer text in `content`. `role` is set on every
-chunk, and tool-call fragments are correlated by `index`.
+- Fields a chunk doesn't carry are left out, so read them with `?.`.
+- Reasoning models such as `magistral-small-latest` stream their chain-of-thought in
+  `reasoning`, separately from the answer text in `content`.
+- Tool-call fragments of one call share an `index`; the first fragment carries the
+  call's `id` and `name`, and the `arguments` fragments are joined in order.
+- Only the last chunk carries a `finishReason`. A reason Mistral adds later is
+  reported as `OTHER`.
 
-The stream releases its connection when it ends. If you stop consuming it early,
-close it explicitly with `chunks.close()`.
+How a stream ends:
+
+- When the model stops at its token limit or its content filter stops it,
+  `generateAsStream` ends with an `ai:LlmInvalidGenerationError` after the text
+  received so far.
+- A stream that ends before Mistral signals the end of the response ends with an
+  `ai:LlmConnectionError`, so a partial answer is never passed off as a whole one.
+- An error the model reports in the stream ends it with an `ai:Error` that carries
+  the model's message.
+
+If you stop reading a stream early, call `close()` on it to end it.
 
 ## Issues and projects
 
