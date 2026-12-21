@@ -262,32 +262,37 @@ public isolated client class ModelProvider {
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
         DocumentContentPart[]|ai:Error content = generateChatCreationContent(prompt);
-        // Started on a separate strand for the same reason as `chatAsStream`.
-        future<stream<string, ai:Error?>|ai:Error> opened =
-            start self.openGenerateStream(content is ai:Error ? content : content.cloneReadOnly());
-        return wait opened;
-    }
-
-    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
-    // separate strand.
-    private isolated function openGenerateStream(DocumentContentPart[] & readonly|ai:Error content)
-            returns stream<string, ai:Error?>|ai:Error {
-        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
-        span.addProvider(PROVIDER_NAME);
-        span.addTemperature(self.temperature);
-        if content is ai:Error {
-            span.close(content);
-            return content;
-        }
-        mistral:ChatCompletionRequest request = {
+        // The request is turned into JSON here, before it's made read-only to pass to the other
+        // strand: `jsondata:toJson` doesn't apply the `mistral` records' wire names to a read-only
+        // value, so `image_url` would be sent as `imageUrl`.
+        json|ai:Error payload = content is ai:Error ? content : jsondata:toJson(<mistral:ChatCompletionRequest>{
             model: self.modelType,
             messages: [{role: ai:USER, content}],
             temperature: self.temperature,
             maxTokens: self.maxTokens,
             'stream: true
-        };
-        span.addInputMessages(request.messages.toJson());
-        stream<ai:ChatMessageChunk, ai:Error?> chunks = check self.openChunkStream(jsondata:toJson(request), span);
+        });
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened =
+            start self.openGenerateStream(payload is ai:Error ? payload : payload.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
+    // separate strand.
+    private isolated function openGenerateStream(json & readonly|ai:Error payload)
+            returns stream<string, ai:Error?>|ai:Error {
+        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
+        span.addProvider(PROVIDER_NAME);
+        span.addTemperature(self.temperature);
+        if payload is ai:Error {
+            span.close(payload);
+            return payload;
+        }
+        if payload is map<json> {
+            span.addInputMessages(payload["messages"]);
+        }
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check self.openChunkStream(payload, span);
         // `toTextStream` yields the answer text and ends with an `ai:LlmInvalidGenerationError`
         // when the model stops before finishing the answer, as the spec requires.
         return ai:toTextStream(chunks);
