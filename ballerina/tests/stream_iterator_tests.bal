@@ -243,3 +243,30 @@ function testIteratorEarlyCloseClosesSpanOnce() returns error? {
             spanEvents.toString());
     test:assertEquals(events.closeCount, 1);
 }
+
+@test:Config
+function testIteratorWithRecordedMagistralReasoning() {
+    // Events recorded from magistral-small-latest with `reasoning_effort: "high"` (only the
+    // padding field `p` removed). The chunk that ends the thinking carries an empty `thinking`
+    // part and the first answer text together.
+    FakeSpan span = new;
+    [MistralChunkIterator, stream<ai:ChatMessageChunk, ai:Error?>, FakeEventStream] [_, chunks, _] =
+        newIterator([
+            string `{"id":"7274b2e5f1244ce4a04897f0915e727b","object":"chat.completion.chunk","created":1797871856,"model":"magistral-small-latest","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`,
+            string `{"id":"7274b2e5f1244ce4a04897f0915e727b","object":"chat.completion.chunk","created":1797871856,"model":"magistral-small-latest","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Okay, I"}]}]},"finish_reason":null}]}`,
+            string `{"id":"7274b2e5f1244ce4a04897f0915e727b","object":"chat.completion.chunk","created":1797871856,"model":"magistral-small-latest","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":" = 13"}]}]},"finish_reason":null}]}`,
+            string `{"id":"7274b2e5f1244ce4a04897f0915e727b","object":"chat.completion.chunk","created":1797871856,"model":"magistral-small-latest","choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[]},{"type":"text","text":"No"}]},"finish_reason":null}]}`,
+            string `{"id":"7274b2e5f1244ce4a04897f0915e727b","object":"chat.completion.chunk","created":1797871856,"model":"magistral-small-latest","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":34,"total_tokens":517,"completion_tokens":483,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":479},"service_tier":"standard"}}`,
+            DONE_SENTINEL
+        ], span);
+    StreamResult result = readAll(chunks);
+    test:assertEquals(result.err, ());
+    string reasoning = string:'join("", ...from ai:ChatMessageChunk chunk in result.chunks
+        let string? part = chunk?.reasoning
+        where part is string
+        select part);
+    test:assertEquals(reasoning, "Okay, I = 13");
+    test:assertEquals(joinContent(result.chunks), "No");
+    test:assertEquals(finalFinishReason(result.chunks), ai:STOP);
+    test:assertTrue(span.getEvents().indexOf("outputTokens:483") !is (), span.getEvents().toString());
+}

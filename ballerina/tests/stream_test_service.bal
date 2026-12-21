@@ -74,7 +74,8 @@ service /llm on new http:Listener(8081) {
         foreach json part in parts {
             map<json> partMap = check part.ensureType();
             string kind = check partMap["type"].ensureType();
-            kinds.push(kind);
+            // A part keeps its data under a key named after its type, such as `image_url`.
+            kinds.push(partMap.hasKey(kind) ? kind : kind + " without an " + kind + " key");
         }
         return sseResponse([chunkData({"content": string:'join(",", ...kinds)}, "stop"), DONE_SENTINEL]);
     }
