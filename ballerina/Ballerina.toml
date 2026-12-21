@@ -1,19 +1,25 @@
 [package]
 authors = ["Ballerina"]
-distribution = "2201.12.0"
+distribution = "2201.14.0"
 keywords = ["AI/LLM", "Cost/Freemium", "Vendor/Mistral", "Area/AI & Machine Learning", "Type/Model Provider", "Type/Connector", "Name/Mistral Model Provider"]
 license = ["Apache-2.0"]
 icon="icon.png"
 name = "ai.mistral"
 org = "ballerinax"
 repository = "https://github.com/ballerina-platform/module-ballerinax-ai.mistral"
-version = "1.2.5"
+version = "1.3.0"
 
-[platform.java21]
+# The streaming API (`chatAsStream`, `generateAsStream`, `ChatMessageChunk`) needs ballerina/ai 1.20.0.
+[[dependency]]
+org = "ballerina"
+name = "ai"
+version = "1.20.0"
+
+[platform.java25]
 graalvmCompatible = true
 
-[[platform.java21.dependency]]
+[[platform.java25.dependency]]
 groupId = "io.ballerina.lib"
 artifactId = "ai.mistral-native"
-version = "1.2.5"
-path = "../native/build/libs/ai.mistral-native-1.2.5.jar"
+version = "1.3.0"
+path = "../native/build/libs/ai.mistral-native-1.3.0.jar"
