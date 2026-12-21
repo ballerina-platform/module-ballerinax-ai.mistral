@@ -48,8 +48,8 @@ check from ai:ChatMessageChunk chunk in chunks
 ```
 
 - Fields a chunk doesn't carry are left out, so read them with `?.`.
-- Reasoning models such as `magistral-small-latest` stream their chain-of-thought in
-  `reasoning`, separately from the answer text in `content`.
+- When a reasoning model such as `magistral-small-latest` streams its chain of thought, it
+  arrives in `reasoning`, separately from the answer text in `content`.
 - Tool-call fragments of one call share an `index`; the first fragment carries the
   call's `id` and `name`, and the `arguments` fragments are joined in order.
 - Only the last chunk carries a `finishReason`. A reason Mistral adds later is
