@@ -104,6 +104,34 @@ function testChatWithUnsupportedContentChunk() {
 }
 
 @test:Config
+function testChatWhenTokenLimitReachedWhileThinking() {
+    ai:ChatAssistantMessage|ai:Error response = reasoningProvider->chat([{role: ai:USER, content: "truncated"}], []);
+    if response !is ai:LlmInvalidGenerationError {
+        test:assertFail("Expected an ai:LlmInvalidGenerationError");
+    }
+    test:assertEquals(response.message(), MAX_TOKENS_REACHED_ERROR_MESSAGE);
+}
+
+@test:Config
+function testGenerateWhenTokenLimitReachedWhileThinking() {
+    string|ai:Error response = reasoningProvider->generate(`truncated-generation`);
+    if response !is ai:LlmInvalidGenerationError {
+        test:assertFail("Expected an ai:LlmInvalidGenerationError");
+    }
+    test:assertEquals(response.message(), MAX_TOKENS_REACHED_ERROR_MESSAGE);
+}
+
+@test:Config
+function testChatErrorIncludesApiErrorMessage() {
+    ai:ChatAssistantMessage|ai:Error response = reasoningProvider->chat([{role: ai:USER, content: "bad-request"}], []);
+    if response !is ai:LlmConnectionError {
+        test:assertFail("Expected an ai:LlmConnectionError");
+    }
+    test:assertEquals(response.message(), "Error while connecting to the model: "
+            + "reasoning_effort='low' is not supported for this model. Must be one of (none, high)");
+}
+
+@test:Config
 function testChatWithMultipleToolCallsInHistory() returns error? {
     ai:ChatMessage[] messages = [
         {role: ai:USER, content: "What is the weather in Paris and London?"},

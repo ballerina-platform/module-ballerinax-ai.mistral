@@ -49,8 +49,12 @@ service /llm on new http:Listener(8080) {
 }
 
 service /chat on new http:Listener(8081) {
-    resource function post chat/completions(@http:Payload map<json> payload) returns json|error {
+    resource function post chat/completions(@http:Payload map<json> payload) returns json|http:BadRequest|error {
         if payload.hasKey("tools") {
+            if payload.toJsonString().includes("truncated-generation") {
+                // The model used up the token limit while thinking, before calling the tool.
+                return getChatServiceResponse([THINKING_CHUNK], finishReason = "length");
+            }
             // Generate requests: return the configured reasoning effort as the tool call result.
             return getChatServiceResponse([THINKING_CHUNK], [
                 {
@@ -89,6 +93,21 @@ service /chat on new http:Listener(8081) {
             "unsupported" => {
                 return getChatServiceResponse([{'type: "image_url", image_url: "https://example.com/image.png"}]);
             }
+            "truncated" => {
+                return getChatServiceResponse([THINKING_CHUNK], finishReason = "length");
+            }
+            "bad-request" => {
+                http:BadRequest badRequest = {
+                    body: {
+                        'object: "error",
+                        message: "reasoning_effort='low' is not supported for this model. Must be one of (none, high)",
+                        'type: "invalid_request_error",
+                        param: (),
+                        code: "3051"
+                    }
+                };
+                return badRequest;
+            }
             "tool-history" => {
                 return getChatServiceResponse(messages[1].toJsonString());
             }
@@ -102,7 +121,7 @@ final json & readonly THINKING_CHUNK = {
     thinking: [{'type: "text", text: "The user wants the sum of 2 and 3, which is 5."}]
 };
 
-isolated function getChatServiceResponse(json content, json toolCalls = ()) returns json => {
+isolated function getChatServiceResponse(json content, json toolCalls = (), string? finishReason = ()) returns json => {
     id: "chatcmpl-test",
     'object: "chat.completion",
     model: "mistral-large-4-0",
@@ -111,7 +130,7 @@ isolated function getChatServiceResponse(json content, json toolCalls = ()) retu
     choices: [
         {
             index: 0,
-            finish_reason: toolCalls is () ? "stop" : "tool_calls",
+            finish_reason: finishReason ?: (toolCalls is () ? "stop" : "tool_calls"),
             message: {role: "assistant", content, tool_calls: toolCalls}
         }
     ]
