@@ -14,6 +14,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import ballerina/ai;
+import ballerina/ai.observe;
 import ballerina/http;
 import ballerinax/mistral;
 
@@ -90,6 +92,7 @@ public enum MISTRAL_AI_MODEL_NAMES {
     MINISTRAL_8B_LATEST = "ministral-8b-latest",
     MISTRAL_SABA_LATEST = "mistral-saba-latest",
     CODESTRAL_LATEST = "codestral-latest",
+    MAGISTRAL_SMALL_LATEST = "magistral-small-latest",
     MISTRAL_SMALL_2402 = "mistral-small-2402",
     MISTRAL_SMALL_2409 = "mistral-small-2409",
     MISTRAL_SMALL_2501 = "mistral-small-2501",
@@ -117,3 +120,227 @@ public enum MISTRAL_AI_MODEL_NAMES {
 
 # Mistral message record.
 type MistralMessages mistral:AssistantMessage|mistral:SystemMessage|mistral:UserMessage|mistral:ToolMessage;
+
+// ── Chat Completions streaming types ──────────────────────────────
+// Models the `CompletionChunk` carried by the `data` of each Server-Sent Event
+// returned by POST /chat/completions when `stream` is true. Field names match the
+// raw JSON keys so they bind directly via `fromJsonStringWithType`.
+//
+// Every record here is open and every field optional or defaulted, and free-form
+// values (roles, finish reasons, content-chunk kinds) are typed as `string`/open
+// records rather than enums. Binding is all-or-nothing: one unmodelled field or
+// one unrecognized enum value fails the whole chunk, and a failed chunk is a
+// dropped token. Tolerance at the wire boundary is deliberate - normalization
+// and validation happen in the mapping functions below.
+// Reference: https://docs.mistral.ai/api/#tag/chat/operation/chat_completion_v1_chat_completions_post
+
+# The `type` of a content fragment carrying the model's chain-of-thought.
+const THINKING_CHUNK_TYPE = "thinking";
+
+# The `finish_reason` Mistral sends when generation was aborted by an error.
+const FINISH_REASON_ERROR = "error";
+
+# A streamed chunk of a chat completion response (the `data` of one Server-Sent Event).
+type CompletionChunk record {
+    # Unique identifier for the completion; the same across every chunk
+    string? id?;
+    # Object type, e.g. "chat.completion.chunk"
+    string? 'object?;
+    # Unix timestamp (seconds) of creation; the same across every chunk
+    int? created?;
+    # The model used to generate the completion
+    string? model?;
+    # The list of streamed choices
+    CompletionResponseStreamChoice[]? choices = ();
+    # Token usage statistics; populated on the final chunk
+    UsageInfo? usage?;
+};
+
+# A single choice within a streamed completion chunk.
+type CompletionResponseStreamChoice record {
+    # Index of the choice in the list of choices
+    int? index = ();
+    # The incremental message delta for this chunk
+    DeltaMessage? delta = ();
+    # Reason the model stopped generating tokens; `()` until the final chunk.
+    # Kept as a `string` rather than an enum: an unrecognized value must degrade
+    # to "unknown reason", not fail the chunk. See `mapFinishReason`.
+    string? finish_reason = ();
+};
+
+# The incremental message content produced in a streamed chunk.
+type DeltaMessage record {
+    # The message content for this chunk: a plain string or structured content
+    # chunks; null or absent for non-content (e.g. tool-call) deltas
+    string|DeltaContentChunk[]? content?;
+    # Index of the delta; null when not applicable
+    int? index?;
+    # Arbitrary metadata associated with the delta; null when absent
+    map<json>? metadata?;
+    # Role of the author of this message; only present on the first delta
+    string? role?;
+    # Identifier of the tool call this delta belongs to; null for non-tool deltas
+    string? tool_call_id?;
+    # Incremental tool calls produced by the model
+    DeltaToolCall[]? tool_calls?;
+};
+
+# A structured content fragment within a streamed delta.
+#
+# Open by design: the spec's content array also carries `image_url`, `document_url`,
+# `reference`, `file` and `audio` chunks, and reasoning models such as
+# `magistral-*` stream `thinking` chunks. Only the fields this module projects
+# onto the normalized chunk are named; every other kind still binds and is then
+# ignored, rather than failing the chunk it arrived in.
+type DeltaContentChunk record {
+    # The kind of the fragment, e.g. "text" or "thinking"
+    string? 'type?;
+    # The text of a `text` fragment
+    string? text?;
+    # The nested fragments of a `thinking` fragment, themselves usually `text`
+    DeltaContentChunk[]? thinking?;
+};
+
+# An incremental tool call delivered within a streamed delta. With parallel tool
+# calling, several tool calls stream concurrently, distinguished by `index`.
+type DeltaToolCall record {
+    # Index used to correlate fragments of the same tool call across chunks
+    int? index?;
+    # Identifier of the tool call; only present on the first chunk of the call
+    string? id?;
+    # The type of the tool, e.g. "function"; only present on the first chunk
+    string? 'type?;
+    # The function being called
+    DeltaFunctionCall? 'function?;
+};
+
+# The function fragment of a streamed tool call.
+type DeltaFunctionCall record {
+    # Name of the function to call; only present on the first chunk of the call
+    string? name?;
+    # Incremental fragment of the function arguments, accumulated as a JSON string.
+    # Mistral models arguments as a string or an object; an object is always a
+    # complete set of arguments.
+    string|map<json>? arguments?;
+};
+
+# Token usage statistics for the completion request. Only the three counts the
+# normalized `ai:CompletionTokenUsage` can hold are modelled; the rest of the
+# spec's fields (cached tokens, audio seconds, prompt breakdowns) land in the
+# open rest field, where a shape change cannot break binding.
+type UsageInfo record {
+    # Number of tokens in the prompt
+    int? prompt_tokens?;
+    # Number of tokens in the generated completion
+    int? completion_tokens?;
+    # Total tokens used (prompt + completion)
+    int? total_tokens?;
+};
+
+// ── Wire → normalized mapping ──────────────────────────────────────────────
+// Projects a Mistral `CompletionChunk` (the wire types above) onto the normalized
+// `ai:ChatMessageChunk` that `chatAsStream` must return; see
+// `MistralChunkIterator.toAiChunk`. Token usage is not part of `ai:ChatMessageChunk`
+// and is reported to the observability span directly from the wire chunk instead.
+
+# The span of a streamed response: the chat span of `chatAsStream` or the
+# generate-content span of `generateAsStream`. Both match it structurally. It's
+# declared here because `observe:LlmSpan` doesn't expose `close` outside the `ai`
+# module.
+type StreamSpan isolated object {
+    public isolated function addResponseId(string|int id);
+    public isolated function addResponseModel(string modelName);
+    public isolated function addInputTokenCount(int count);
+    public isolated function addOutputTokenCount(int count);
+    public isolated function addFinishReason(string|string[] reason);
+    public isolated function addOutputType(observe:OutputType outputType);
+    public isolated function addOutputMessages(json messages);
+    public isolated function close(error? err = ());
+};
+
+# Flattens a streamed delta's content onto the plain answer text the `ai` chunk
+# carries. A delta is usually a bare string; when the model streams structured
+# fragments instead, the `text` ones are concatenated and every other kind
+# (`thinking`, image/document/reference/file/audio) dropped, since the normalized
+# `content` holds answer text only. Reasoning goes to `toReasoningString`.
+#
+# + content - The `content` of a streamed delta
+# + return - The answer text of the delta, or `()` when it carries none
+isolated function toContentString(string|DeltaContentChunk[]? content) returns string? {
+    if content is string? {
+        return content;
+    }
+    string text = "";
+    boolean found = false;
+    foreach DeltaContentChunk fragment in content {
+        string? fragmentText = fragment?.text;
+        // A fragment with no explicit kind but a `text` field is a text fragment;
+        // this is how `mistral:TextChunk` arrives on the wire.
+        if fragmentText is string && fragment?.'type != THINKING_CHUNK_TYPE {
+            text += fragmentText;
+            found = true;
+        }
+    }
+    return found ? text : ();
+}
+
+# Extracts the reasoning (chain-of-thought) text of a streamed delta.
+#
+# Reasoning models such as `magistral-*` stream their thinking as `thinking`
+# fragments whose own `thinking` field holds nested `text` fragments. The
+# normalized `ai:ChatMessageChunk.reasoning` field carries these
+# separately from the answer text.
+#
+# + content - The `content` of a streamed delta
+# + return - The reasoning text of the delta, or `()` when it carries none
+isolated function toReasoningString(string|DeltaContentChunk[]? content) returns string? {
+    if content is string? {
+        return ();
+    }
+    string reasoning = "";
+    boolean found = false;
+    foreach DeltaContentChunk fragment in content {
+        if fragment?.'type != THINKING_CHUNK_TYPE {
+            continue;
+        }
+        DeltaContentChunk[]? nested = fragment?.thinking;
+        if nested is () {
+            continue;
+        }
+        foreach DeltaContentChunk thought in nested {
+            string? thoughtText = thought?.text;
+            if thoughtText is string {
+                reasoning += thoughtText;
+                found = true;
+            }
+        }
+    }
+    return found ? reasoning : ();
+}
+
+# Maps a Mistral finish reason onto the `ai:FinishReason` enum.
+#
+# Mistral's documented reasons are `stop`, `length`, `model_length`, `error` and
+# `tool_calls`. `model_length` folds into `length` (both mean the token budget
+# ran out); `error` fails the stream before reaching here. Any other reason,
+# such as one added to the API later, maps to `OTHER`.
+#
+# + finishReason - The finish reason from the wire chunk
+# + return - The mapped `ai:FinishReason`
+isolated function mapFinishReason(string finishReason) returns ai:FinishReason {
+    match finishReason {
+        "stop" => {
+            return ai:STOP;
+        }
+        "length"|"model_length" => {
+            return ai:LENGTH;
+        }
+        "tool_calls" => {
+            return ai:TOOL_CALLS;
+        }
+        "content_filter" => {
+            return ai:CONTENT_FILTER;
+        }
+    }
+    return ai:OTHER;
+}

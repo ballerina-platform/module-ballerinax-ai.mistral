@@ -5,7 +5,7 @@ Mistral AI provides high-performance, open-weights large language models (LLMs) 
 ### Key Features
 
 - Seamless integration with high-performance Mistral LLMs
-- Support for chat completions and text generation
+- Support for chat completions and text generation, with streaming responses
 - Efficient handling of model parameters and prompts
 - Simplified access to Mistral AI's API endpoints
 - Secure communication with API key authentication

@@ -16,14 +16,25 @@
 
 import ballerina/ai;
 import ballerina/ai.observe;
+import ballerina/data.jsondata;
+import ballerina/http;
 import ballerina/jballerina.java;
 import ballerina/lang.regexp;
+import ballerina/observe as tracing;
+import ballerina/log;
 import ballerina/uuid;
 import ballerinax/mistral;
 
 const DEFAULT_MISTRAL_AI_SERVICE_URL = "https://api.mistral.ai/v1";
 const DEFAULT_MAX_TOKEN_COUNT = 512;
 const DEFAULT_TEMPERATURE = 0.7d;
+const PROVIDER_NAME = "mistral_ai";
+const CHAT_COMPLETIONS_PATH = "/chat/completions";
+# The payload Mistral sends as the last event of a chat completion stream.
+const DONE_SENTINEL = "[DONE]";
+# Upper bound on how much of an upstream error body is quoted back in an error
+# message, so a large or unexpected response cannot dominate the message.
+const MAX_ERROR_DETAIL_LENGTH = 512;
 
 # MistralAiProvider is a client class that provides an interface for interacting with Mistral AI Large Language Models.
 @display {
@@ -32,6 +43,9 @@ const DEFAULT_TEMPERATURE = 0.7d;
 public isolated client class ModelProvider {
     *ai:ModelProvider;
     private final mistral:Client llmClient;
+    // Raw HTTP client used for the streaming endpoint; the generated `mistral:Client`
+    // binds responses to a single value and cannot consume Server-Sent Events.
+    private final http:Client streamClient;
     private final string modelType;
     private final decimal temperature;
     private final int maxTokens;
@@ -76,7 +90,33 @@ public isolated client class ModelProvider {
             return error ai:Error("Failed to initialize MistralAiProvider", llmClient);
         }
 
+        // Mirrors `mistralConfig` field for field: the streaming endpoint must honour
+        // the same proxy, TLS, pooling and retry settings as `chat`, or a deployment
+        // behind a proxy or a custom CA would work for `chat` and fail for `chatAsStream`.
+        http:ClientConfiguration streamClientConfig = {
+            auth: {token: apiKey},
+            httpVersion: connectionConfig.httpVersion,
+            http1Settings: connectionConfig.http1Settings ?: {},
+            http2Settings: connectionConfig?.http2Settings ?: {},
+            timeout: connectionConfig.timeout,
+            forwarded: connectionConfig.forwarded,
+            poolConfig: connectionConfig?.poolConfig,
+            cache: connectionConfig?.cache ?: {},
+            compression: connectionConfig.compression,
+            circuitBreaker: connectionConfig?.circuitBreaker,
+            retryConfig: connectionConfig?.retryConfig,
+            responseLimits: connectionConfig?.responseLimits ?: {},
+            secureSocket: connectionConfig?.secureSocket,
+            proxy: connectionConfig?.proxy,
+            validation: connectionConfig.validation
+        };
+        http:Client|error streamClient = new (serviceUrl, streamClientConfig);
+        if streamClient is error {
+            return error ai:Error("Failed to initialize the Mistral AI streaming client", streamClient);
+        }
+
         self.llmClient = llmClient;
+        self.streamClient = streamClient;
         self.modelType = modelType;
         self.temperature = temperature;
         self.maxTokens = maxTokens;
@@ -91,7 +131,7 @@ public isolated client class ModelProvider {
     isolated remote function chat(ai:ChatMessage[]|ai:ChatUserMessage messages, ai:ChatCompletionFunctions[] tools, string? stop = ())
         returns ai:ChatAssistantMessage|ai:Error {
         observe:ChatSpan span = observe:createChatSpan(self.modelType);
-        span.addProvider("mistral_ai");
+        span.addProvider(PROVIDER_NAME);
         if stop is string {
             span.addStopSequence(stop);
         }
@@ -101,34 +141,13 @@ public isolated client class ModelProvider {
             span.addInputMessages(inputMessage);
         }
 
-        MistralMessages[] mistralMessages = check self.mapToMistralMessageRecords(messages);
-        mistral:ChatCompletionRequest request = {
-            model: self.modelType,
-            stop,
-            messages: mistralMessages,
-            temperature: self.temperature,
-            maxTokens: self.maxTokens
-        };
-
         if tools.length() > 0 {
             span.addTools(tools);
-            mistral:Function[] mistralFunctions = [];
-            foreach ai:ChatCompletionFunctions toolFunction in tools {
-                mistral:Function mistralFunction = {
-                    name: toolFunction.name,
-                    description: toolFunction.description,
-                    strict: false,
-                    parameters: toolFunction.parameters ?: {}
-                };
-                mistralFunctions.push(mistralFunction);
-            }
-
-            mistral:Tool[] mistralTools = [];
-            foreach mistral:Function mistralfunction in mistralFunctions {
-                mistral:Tool mistralTool = {'function: mistralfunction};
-                mistralTools.push(mistralTool);
-            }
-            request.tools = mistralTools;
+        }
+        mistral:ChatCompletionRequest|ai:Error request = self.buildChatCompletionRequest(messages, tools, stop, false);
+        if request is ai:Error {
+            span.close(request);
+            return request;
         }
 
         mistral:ChatCompletionResponse|error response = self.llmClient->/chat/completions.post(request);
@@ -179,25 +198,169 @@ public isolated client class ModelProvider {
         'class: "io.ballerina.lib.ai.mistral.Generator"
     } external;
 
-    # Generates a random tool ID.
+    # Sends a streaming chat request to the Mistral AI model with the given messages and tools.
     #
-    # + return - A random tool ID string
-    private isolated function generateToolId() returns string {
-        string randomToolId = "";
-        string randomId = uuid:createRandomUuid();
-        regexp:RegExp alphanumericPattern = re `[a-zA-Z0-9]`;
-        int iterationCount = 0;
+    # The returned stream holds the connection open for as long as the model keeps
+    # producing tokens, so a long generation can outlive the client's default timeout;
+    # raise `timeout` in the connection configuration when that is a risk. Close the
+    # stream if iteration stops early.
+    #
+    # + messages - List of chat messages or a single user message
+    # + tools - Tool definitions to be used for the tool call
+    # + stop - Stop sequence to stop the completion
+    # + return - A stream of chat message chunks, or an error in case of failures
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools = [], string? stop = ())
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        json|ai:Error inputMessage = convertMessageToJson(messages);
+        mistral:ChatCompletionRequest|ai:Error request = self.buildChatCompletionRequest(messages, tools, stop, true);
+        // `jsondata:toJson` is required here: the `mistral` records carry
+        // `@jsondata:Name` annotations, so a plain `toJson()` would emit the
+        // Ballerina field names (`maxTokens`, `toolCalls`) instead of the wire ones.
+        json|ai:Error payload = request is ai:Error ? request : jsondata:toJson(request);
+        // The span stays open while the stream is read, so it's started on a separate strand. Started
+        // on the caller's strand, it would still be the strand's current span when this method returns,
+        // and the caller's later spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                payload is ai:Error ? payload : payload.cloneReadOnly(),
+                inputMessage is ai:Error ? () : inputMessage.cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
 
-        foreach string character in randomId {
-            if alphanumericPattern.isFullMatch(character) {
-                randomToolId = randomToolId + character;
-                iterationCount = iterationCount + 1;
-            }
-            if iterationCount == 9 {
-                break;
-            }
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate strand.
+    private isolated function openChatStream(json & readonly|ai:Error payload, json & readonly inputMessage,
+            ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        observe:ChatSpan span = observe:createChatSpan(self.modelType);
+        span.addProvider(PROVIDER_NAME);
+        if stop is string {
+            span.addStopSequence(stop);
         }
-        return randomToolId;
+        span.addTemperature(self.temperature);
+        if inputMessage !is () {
+            span.addInputMessages(inputMessage);
+        }
+        if tools.length() > 0 {
+            span.addTools(tools);
+        }
+        if payload is ai:Error {
+            span.close(payload);
+            return payload;
+        }
+        return self.openChunkStream(payload, span);
+    }
+
+    # Sends a streaming chat request to the model using the given prompt and streams
+    # back the generated answer as text fragments.
+    #
+    # Streaming produces text only: structured types have no valid intermediate state,
+    # so use `generate` for structured output. Images and documents in the prompt are
+    # sent the same way `generate` sends them. When the model stops at its token limit,
+    # the stream ends with an `ai:LlmInvalidGenerationError` after the text received so far.
+    #
+    # + prompt - The prompt to use in the chat request
+    # + return - A stream of text fragments, or an error if generation fails
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        DocumentContentPart[]|ai:Error content = generateChatCreationContent(prompt);
+        // The request is turned into JSON here, before it's made read-only to pass to the other
+        // strand: `jsondata:toJson` doesn't apply the `mistral` records' wire names to a read-only
+        // value, so `image_url` would be sent as `imageUrl`.
+        json|ai:Error payload = content is ai:Error ? content : jsondata:toJson(<mistral:ChatCompletionRequest>{
+            model: self.modelType,
+            messages: [{role: ai:USER, content}],
+            temperature: self.temperature,
+            maxTokens: self.maxTokens,
+            'stream: true
+        });
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened =
+            start self.openGenerateStream(payload is ai:Error ? payload : payload.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
+    // separate strand.
+    private isolated function openGenerateStream(json & readonly|ai:Error payload)
+            returns stream<string, ai:Error?>|ai:Error {
+        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
+        span.addProvider(PROVIDER_NAME);
+        span.addTemperature(self.temperature);
+        if payload is ai:Error {
+            span.close(payload);
+            return payload;
+        }
+        if payload is map<json> {
+            span.addInputMessages(payload["messages"]);
+        }
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check self.openChunkStream(payload, span);
+        // `toTextStream` yields the answer text and ends with an `ai:LlmInvalidGenerationError`
+        // when the model stops before finishing the answer, as the spec requires.
+        return ai:toTextStream(chunks);
+    }
+
+    // Sends a streaming request to /chat/completions and returns its chunk stream. The span is
+    // closed here if the request fails, and by the returned stream's iterator otherwise.
+    private isolated function openChunkStream(json payload, StreamSpan span)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        http:Response|error response = self.streamClient->post(CHAT_COMPLETIONS_PATH, payload);
+        if response is error {
+            ai:Error err = error ai:LlmConnectionError("Error while connecting to the model for streaming", response);
+            span.close(err);
+            return err;
+        }
+        if response.statusCode != http:STATUS_OK {
+            // A non-2xx response (e.g. rate limiting, invalid model) is returned as a
+            // plain JSON error body, not an SSE stream. Surface it instead of failing
+            // with a misleading "not text/event-stream" error from getSseEventStream().
+            ai:Error err = error ai:LlmConnectionError(string `Model returned an error while streaming (HTTP ${
+                    response.statusCode}): ${getErrorResponseDetail(response)}`);
+            span.close(err);
+            return err;
+        }
+        stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
+        if sseStream is error {
+            ai:Error err = error ai:LlmInvalidResponseError("Failed to open the SSE stream from the model", sseStream);
+            span.close(err);
+            return err;
+        }
+        // The iterator owns `sseStream` and `span` from here: it closes both exactly once.
+        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new MistralChunkIterator(sseStream, span));
+        return chunkStream;
+    }
+
+    # Builds the Mistral chat completion request shared by `chat` and `chatAsStream`.
+    #
+    # + messages - List of chat messages or a single user message
+    # + tools - Tool definitions to be exposed to the model
+    # + stop - Stop sequence to stop the completion
+    # + streaming - Whether the model should stream the response back
+    # + return - The mapped request, or an error if the messages could not be mapped
+    private isolated function buildChatCompletionRequest(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools, string? stop, boolean streaming)
+            returns mistral:ChatCompletionRequest|ai:Error {
+        mistral:ChatCompletionRequest request = {
+            model: self.modelType,
+            stop,
+            messages: check self.mapToMistralMessageRecords(messages),
+            temperature: self.temperature,
+            maxTokens: self.maxTokens,
+            'stream: streaming
+        };
+        if tools.length() > 0 {
+            mistral:Tool[] mistralTools = [];
+            foreach ai:ChatCompletionFunctions tool in tools {
+                mistralTools.push({
+                    'function: {
+                        name: tool.name,
+                        description: tool.description,
+                        strict: false,
+                        parameters: tool.parameters ?: {}
+                    }
+                });
+            }
+            request.tools = mistralTools;
+        }
+        return request;
     }
 
     private isolated function mapToMistralMessageRecords(ai:ChatMessage[]|ai:ChatUserMessage messages)
@@ -215,7 +378,7 @@ public isolated client class ModelProvider {
                 mistral:AssistantMessage mistralAssistantMessage = {role: ai:ASSISTANT, content: message.content};
                 if toolCalls is ai:FunctionCall[] {
                     mistral:FunctionCall functionCall = {name: toolCalls[0].name, arguments: toolCalls[0].arguments.toJsonString()};
-                    mistral:ToolCall[] toolCall = [{'function: functionCall, id: toolCalls[0]?.id ?: self.generateToolId()}];
+                    mistral:ToolCall[] toolCall = [{'function: functionCall, id: toolCalls[0]?.id ?: generateToolId()}];
                     mistralAssistantMessage.toolCalls = toolCall;
                 }
                 mistralMessages.push(mistralAssistantMessage);
@@ -223,7 +386,7 @@ public isolated client class ModelProvider {
                 mistral:ToolMessage mistralToolMessage = {
                     role: "tool",
                     content: message.content,
-                    toolCallId: message.id ?: self.generateToolId()
+                    toolCallId: message.id ?: generateToolId()
                 };
                 mistralMessages.push(mistralToolMessage);
             }
@@ -345,4 +508,454 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     }
     return messages !is ai:ChatUserMessage|ai:ChatSystemMessage ? messages :
         {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
+}
+
+# Generates a random tool call ID: nine alphanumeric characters, the format Mistral uses.
+#
+# + return - A random tool ID string
+isolated function generateToolId() returns string {
+    string randomToolId = "";
+    string randomId = uuid:createRandomUuid();
+    regexp:RegExp alphanumericPattern = re `[a-zA-Z0-9]`;
+    int iterationCount = 0;
+
+    foreach string character in randomId {
+        if alphanumericPattern.isFullMatch(character) {
+            randomToolId = randomToolId + character;
+            iterationCount = iterationCount + 1;
+        }
+        if iterationCount == 9 {
+            break;
+        }
+    }
+    return randomToolId;
+}
+
+# A tool call assembled from its streamed fragments, kept for the span's output.
+type StreamedToolCall record {|
+    # The id of the call
+    string? id = ();
+    # The id Mistral sent for the call, if any
+    string? wireId = ();
+    # The name of the function to call
+    string? name = ();
+    # The argument fragments received so far, joined
+    string arguments = "";
+|};
+
+# Iterator that converts Mistral AI's Server-Sent Event stream into a stream of
+# normalized `ai:ChatMessageChunk` values.
+#
+# A Mistral stream ends with a chunk that carries a `finish_reason`, then a `[DONE]`
+# event. The response counts as complete once either arrives; an event stream that
+# ends before that was cut short, and fails with an `ai:LlmConnectionError` rather
+# than passing a partial answer off as a whole one.
+#
+# The iterator owns the SSE stream and the span and closes both exactly once: when
+# the stream ends, fails, or the caller closes it.
+class MistralChunkIterator {
+    private stream<http:SseEvent, error?> sseStream;
+    private final StreamSpan span;
+    // Whether the iterator has ended: no more values will be produced.
+    private boolean finished = false;
+    // Whether the model signalled the end of the response (a finish reason or `[DONE]`).
+    private boolean completed = false;
+    private boolean finishReasonSeen = false;
+    private boolean sawToolCalls = false;
+    private boolean responseIdRecorded = false;
+    private boolean responseModelRecorded = false;
+    // Tool-call indexes handed out so far, so a call without an `index` gets one of its own.
+    private int nextToolCallIndex = 0;
+    private int lastToolCallIndex = -1;
+    // The index given to the latest call at each wire `index`. Mistral's schema defaults `index`
+    // to 0, so different calls can share one; a call keeps its wire index unless it is taken.
+    private final map<int> indexByWireIndex = {};
+    // The tool calls seen so far, by index. Used to give a new call an id and, when
+    // tracing, to record the calls on the span.
+    private final map<StreamedToolCall> toolCalls = {};
+    // Whether the streamed answer is kept for the span. Off when tracing is disabled, so a stream
+    // doesn't hold the whole response in memory for a span that records nothing.
+    private final boolean recordOutput;
+    // The streamed answer text fragments, joined only when the output is recorded.
+    private final string[] contentFragments = [];
+
+    isolated function init(stream<http:SseEvent, error?> sseStream, StreamSpan span,
+            boolean recordOutput = tracing:isTracingEnabled()) {
+        self.sseStream = sseStream;
+        self.span = span;
+        self.recordOutput = recordOutput;
+    }
+
+    public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
+        if self.finished {
+            return ();
+        }
+        while true {
+            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
+            if event is error {
+                if self.completed {
+                    // Every chunk was already delivered; only the tail of the connection failed.
+                    log:printWarn("Error while reading the end of the Mistral AI response stream", 'error = event);
+                    self.terminate();
+                    return ();
+                }
+                return self.failStream(error ai:LlmConnectionError(
+                        string `Error while reading the model stream: ${event.message()}`, event));
+            }
+            if event is () {
+                if self.completed {
+                    self.terminate();
+                    return ();
+                }
+                return self.failStream(error ai:LlmConnectionError(
+                        "The model stream ended before the response was complete"));
+            }
+            string? data = event.value.data;
+            if data is () {
+                continue;
+            }
+            string trimmedData = data.trim();
+            if trimmedData == "" {
+                continue;
+            }
+            if trimmedData == DONE_SENTINEL {
+                self.completed = true;
+                if self.finishReasonSeen {
+                    self.terminate();
+                    return ();
+                }
+                // The model ended the stream without a finish reason. The caller still
+                // gets a final chunk, with `OTHER` as the reason.
+                self.finishReasonSeen = true;
+                self.span.addFinishReason(ai:OTHER);
+                self.terminate();
+                return {value: {role: ai:ASSISTANT, finishReason: ai:OTHER}};
+            }
+            json|error payload = trimmedData.fromJsonString();
+            if payload is error {
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        string `Invalid or malformed chunk received from the model while streaming: ${
+                            payload.message()}`, payload));
+            }
+            string? errorMessage = getStreamErrorMessage(payload);
+            if errorMessage is string {
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        string `The model returned an error while streaming: ${errorMessage}`));
+            }
+            CompletionChunk|error wireChunk = payload.cloneWithType();
+            if wireChunk is error {
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        string `Invalid or malformed chunk received from the model while streaming: ${
+                            wireChunk.message()}`, wireChunk));
+            }
+            self.recordResponseDetails(wireChunk);
+            CompletionResponseStreamChoice[]? choices = wireChunk.choices;
+            if choices is () || choices.length() == 0 {
+                continue;
+            }
+            CompletionResponseStreamChoice choice = choices[0];
+            string? rawFinishReason = choice.finish_reason;
+            if rawFinishReason == FINISH_REASON_ERROR {
+                // The model aborted mid-generation. Ending normally here would report
+                // the truncated answer as a complete one.
+                self.span.addFinishReason(rawFinishReason);
+                return self.failStream(error ai:LlmInvalidResponseError(
+                        "The model stopped generating because of an error before the response was complete"));
+            }
+            ai:ChatMessageChunk? chunk = self.toAiChunk(wireChunk, choice);
+            if chunk is ai:ChatMessageChunk {
+                return {value: chunk};
+            }
+        }
+    }
+
+    public isolated function close() returns ai:Error? {
+        if self.finished {
+            return ();
+        }
+        self.finished = true;
+        // A caller that abandons the stream early still ends the span here.
+        error? result = self.sseStream.close();
+        ai:Error? closeError = result is error ?
+            error ai:LlmConnectionError("Error while closing the model stream", result) : ();
+        self.recordOutputMessage();
+        closeStreamSpan(self.span, closeError);
+        return closeError;
+    }
+
+    # Maps one streamed choice onto the normalized chunk. Absent fields are left out,
+    # and empty strings are not sent.
+    #
+    # + wireChunk - The raw chunk
+    # + choice - The first choice of the chunk
+    # + return - The normalized chunk, or `()` when it carries nothing for the caller
+    private isolated function toAiChunk(CompletionChunk wireChunk, CompletionResponseStreamChoice choice)
+            returns ai:ChatMessageChunk? {
+        ai:ChatMessageChunk chunk = {role: ai:ASSISTANT};
+        boolean hasData = false;
+        string|DeltaContentChunk[]? wireContent = choice.delta?.content;
+        string? content = toContentString(wireContent);
+        if content is string && content.length() > 0 {
+            chunk.content = content;
+            hasData = true;
+            if self.recordOutput {
+                self.contentFragments.push(content);
+            }
+        }
+        string? reasoning = toReasoningString(wireContent);
+        if reasoning is string && reasoning.length() > 0 {
+            chunk.reasoning = reasoning;
+            hasData = true;
+        }
+        DeltaToolCall[]? wireToolCalls = choice.delta?.tool_calls;
+        if wireToolCalls is DeltaToolCall[] && wireToolCalls.length() > 0 {
+            chunk.toolCalls = from DeltaToolCall wireToolCall in wireToolCalls
+                select self.toToolCallChunk(wireToolCall);
+            self.sawToolCalls = true;
+            hasData = true;
+        }
+        string? rawFinishReason = choice.finish_reason;
+        if rawFinishReason is string {
+            ai:FinishReason finishReason = mapFinishReason(rawFinishReason);
+            if finishReason == ai:STOP && self.sawToolCalls {
+                // Judged over the whole stream: an answer that called tools reports
+                // `TOOL_CALLS`, whichever chunk the calls arrived in.
+                finishReason = ai:TOOL_CALLS;
+            }
+            chunk.finishReason = finishReason;
+            self.span.addFinishReason(rawFinishReason);
+            self.finishReasonSeen = true;
+            self.completed = true;
+            hasData = true;
+        }
+        if !hasData {
+            return ();
+        }
+        string? id = wireChunk?.id;
+        if id is string {
+            chunk.id = id;
+        }
+        return chunk;
+    }
+
+    # Maps one streamed tool-call fragment, giving it a stable index and, on the
+    # first fragment of a call, an id if Mistral sent none.
+    #
+    # + wireToolCall - The raw tool-call fragment
+    # + return - The normalized tool-call fragment
+    private isolated function toToolCallChunk(DeltaToolCall wireToolCall) returns ai:ToolCallChunk {
+        string? id = wireToolCall?.id;
+        int index;
+        int? wireIndex = wireToolCall?.index;
+        if wireIndex is int {
+            string wireKey = wireIndex.toString();
+            int? mapped = self.indexByWireIndex[wireKey];
+            StreamedToolCall? current = mapped is int ? self.toolCalls[mapped.toString()] : ();
+            string? currentWireId = current is StreamedToolCall ? current.wireId : ();
+            if mapped is int && (id is () || currentWireId is () || currentWireId == id) {
+                // Another fragment of the call at this wire index.
+                index = mapped;
+            } else {
+                // A new call: it keeps its wire index unless another call already has it.
+                index = mapped is () && !self.toolCalls.hasKey(wireKey) ? wireIndex : self.nextToolCallIndex;
+                self.indexByWireIndex[wireKey] = index;
+            }
+        } else if id is string || self.lastToolCallIndex < 0 {
+            // A call with an id but no index is a new call.
+            index = self.nextToolCallIndex;
+        } else {
+            // A fragment with neither continues the call before it.
+            index = self.lastToolCallIndex;
+        }
+        self.lastToolCallIndex = index;
+        if index >= self.nextToolCallIndex {
+            self.nextToolCallIndex = index + 1;
+        }
+
+        ai:ToolCallChunk toolCall = {index};
+        string key = index.toString();
+        StreamedToolCall? known = self.toolCalls[key];
+        StreamedToolCall call;
+        if known is () {
+            // The first fragment of a call: it must carry an id, so a later tool
+            // result can be matched to it, as `chat` does.
+            call = {id: id ?: generateToolId(), wireId: id};
+            self.toolCalls[key] = call;
+            toolCall.id = <string>call.id;
+        } else {
+            call = known;
+            if id is string {
+                toolCall.id = id;
+            }
+        }
+        DeltaFunctionCall? fn = wireToolCall?.'function;
+        if fn is DeltaFunctionCall {
+            string? name = fn?.name;
+            if name is string && name.length() > 0 {
+                toolCall.name = name;
+                call.name = name;
+            }
+            string|map<json>? wireArguments = fn?.arguments;
+            // Mistral may send the arguments as an object, which is always the whole set.
+            string? arguments = wireArguments is map<json> ? wireArguments.toJsonString() : wireArguments;
+            if arguments is string && arguments.length() > 0 {
+                toolCall.arguments = arguments;
+                if self.recordOutput {
+                    call.arguments += arguments;
+                }
+            }
+        }
+        return toolCall;
+    }
+
+    # Records the response id, model and token usage on the span. Mistral repeats the
+    # id and model on every chunk and sends `usage` on the final one.
+    #
+    # + wireChunk - The raw chunk
+    private isolated function recordResponseDetails(CompletionChunk wireChunk) {
+        string? id = wireChunk?.id;
+        if id is string && !self.responseIdRecorded {
+            self.span.addResponseId(id);
+            self.responseIdRecorded = true;
+        }
+        string? model = wireChunk?.model;
+        if model is string && !self.responseModelRecorded {
+            self.span.addResponseModel(model);
+            self.responseModelRecorded = true;
+        }
+        UsageInfo? usage = wireChunk?.usage;
+        if usage is () {
+            return;
+        }
+        int? promptTokens = usage?.prompt_tokens;
+        if promptTokens is int {
+            self.span.addInputTokenCount(promptTokens);
+        }
+        int? completionTokens = usage?.completion_tokens;
+        if completionTokens is int {
+            self.span.addOutputTokenCount(completionTokens);
+        }
+    }
+
+    # Returns the assistant message assembled from the chunks received so far, as `chat` would
+    # have returned it, or `()` if no answer text or tool call was received. Only filled in
+    # when the output is recorded.
+    #
+    # + return - The assembled message, or `()`
+    isolated function outputMessage() returns ai:ChatAssistantMessage? {
+        string content = string:'join("", ...self.contentFragments);
+        ai:FunctionCall[] calls = [];
+        foreach StreamedToolCall call in self.toolCalls {
+            map<json>|error arguments = call.arguments == "" ? {} : call.arguments.fromJsonStringWithType();
+            calls.push({name: call.name ?: "", arguments: arguments is map<json> ? arguments : (), id: call.id});
+        }
+        if content.length() == 0 && calls.length() == 0 {
+            return ();
+        }
+        ai:ChatAssistantMessage message = {role: ai:ASSISTANT, content: content.length() > 0 ? content : ()};
+        if calls.length() > 0 {
+            message.toolCalls = calls;
+        }
+        return message;
+    }
+
+    # Records the answer received so far as the span's output, before the span is closed.
+    private isolated function recordOutputMessage() {
+        if !self.recordOutput {
+            return;
+        }
+        ai:ChatAssistantMessage? output = self.outputMessage();
+        if output is ai:ChatAssistantMessage {
+            self.span.addOutputType(observe:TEXT);
+            self.span.addOutputMessages(output);
+        }
+    }
+
+    # Ends the stream with `err` and returns it.
+    #
+    # + err - The error that ended the stream
+    # + return - The same error
+    private isolated function failStream(ai:Error err) returns ai:Error {
+        self.terminate(err);
+        return err;
+    }
+
+    # Marks the stream finished, records the output, closes the span and releases the
+    # SSE stream. Releasing the stream is best effort: every value the caller can still
+    # see has already been produced, so a failure to close must not replace it.
+    #
+    # + err - The error that ended the stream, or `()` when it ended normally
+    private isolated function terminate(ai:Error? err = ()) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.recordOutputMessage();
+        closeStreamSpan(self.span, err);
+        error? result = self.sseStream.close();
+        if result is error {
+            log:printDebug("Failed to close the Mistral AI response stream", 'error = result);
+        }
+    }
+}
+
+# Closes the span of a streamed response on a separate strand. Closing a span makes its parent the
+# current span of the strand that closes it, so closing it on the strand that reads the stream would
+# nest that strand's later spans under the call that opened the stream.
+#
+# + span - The span of the streamed response
+# + err - The error the stream ended with, if any
+isolated function closeStreamSpan(StreamSpan span, error? err = ()) {
+    future<()> closed = start span.close(err);
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
+    }
+}
+
+# Returns the message of an error event in the stream, or `()` if the payload is a
+# normal chunk. Mistral reports errors as `{"object": "error", "message": ...}`;
+# an `{"error": ...}` object is accepted too.
+#
+# + payload - The parsed `data` of an event
+# + return - The error message, or `()`
+isolated function getStreamErrorMessage(json payload) returns string? {
+    if payload !is map<json> {
+        return ();
+    }
+    json err = payload["error"];
+    if err is string {
+        return err;
+    }
+    if err is map<json> {
+        json message = err["message"];
+        return message is string ? message : err.toJsonString();
+    }
+    if payload["object"] == "error" || !payload.hasKey("choices") {
+        json message = payload["message"];
+        if message is string {
+            return message;
+        }
+        json detail = payload["detail"];
+        if detail !is () {
+            return detail.toJsonString();
+        }
+    }
+    return ();
+}
+
+# Extracts a short, human-readable detail from a non-2xx streaming response, for
+# use in the error message. Falls back to the status code when the body is not
+# readable JSON, and truncates so an unexpectedly large body cannot dominate.
+#
+# + response - The non-2xx response from the model
+# + return - The detail to quote in the error message
+isolated function getErrorResponseDetail(http:Response response) returns string {
+    json|error errorPayload = response.getJsonPayload();
+    if errorPayload is error {
+        return string `no error details in the response body`;
+    }
+    string detail = errorPayload.toJsonString();
+    return detail.length() > MAX_ERROR_DETAIL_LENGTH ?
+        detail.substring(0, MAX_ERROR_DETAIL_LENGTH) + "..." : detail;
 }
