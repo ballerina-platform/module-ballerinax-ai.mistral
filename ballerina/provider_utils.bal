@@ -35,6 +35,9 @@ const RESULT = "result";
 const GET_RESULTS_TOOL = "getResults";
 const FUNCTION = "function";
 const NO_RELEVANT_RESPONSE_FROM_THE_LLM = "No relevant response from the LLM";
+const CONNECTION_ERROR_MESSAGE = "Error while connecting to the model";
+const MAX_TOKENS_REACHED_ERROR_MESSAGE = "The model reached the token limit before producing a response. "
+    + "Increase 'maxTokens', or use a lower 'reasoningEffort' for reasoning models.";
 
 isolated function generateJsonObjectSchema(map<json> schema) returns ResponseSchema {
     string[] supportedMetaDataFields = ["$schema", "$id", "$anchor", "$comment", "title", "description"];
@@ -229,7 +232,8 @@ isolated function getGetResultsTool(map<json> parameters) returns mistral:Tool[]
 }
 
 isolated function generateLlmResponse(mistral:Client llmClient, int maxTokens, MISTRAL_AI_MODEL_NAMES modelType,
-        decimal temperature, ai:Prompt prompt, typedesc<json> expectedResponseTypedesc) returns anydata|ai:Error {
+        decimal temperature, ReasoningEffort? reasoningEffort, ai:Prompt prompt,
+        typedesc<json> expectedResponseTypedesc) returns anydata|ai:Error {
     observe:GenerateContentSpan span = observe:createGenerateContentSpan(modelType);
     span.addProvider("mistral_ai");
 
@@ -258,10 +262,13 @@ isolated function generateLlmResponse(mistral:Client llmClient, int maxTokens, M
         maxTokens,
         toolChoice: getGetResultsToolChoice()
     };
+    if reasoningEffort is ReasoningEffort {
+        request.reasoningEffort = reasoningEffort;
+    }
     span.addInputMessages(request.messages.toJson());
     mistral:ChatCompletionResponse|error response = llmClient->/chat/completions.post(request);
     if response is error {
-        ai:Error err = error ai:LlmConnectionError("Error while connecting to the model", response);
+        ai:Error err = getLlmConnectionError(response);
         span.close(err);
         return err;
     }
@@ -290,7 +297,9 @@ isolated function generateLlmResponse(mistral:Client llmClient, int maxTokens, M
     mistral:ToolCall[]? toolCalls = message?.toolCalls;
 
     if toolCalls == () || toolCalls.length() == 0 {
-        ai:Error err = error(NO_RELEVANT_RESPONSE_FROM_THE_LLM);
+        ai:Error err = isTokenLimitReached(choices[0])
+            ? error ai:LlmInvalidGenerationError(MAX_TOKENS_REACHED_ERROR_MESSAGE)
+            : error(NO_RELEVANT_RESPONSE_FROM_THE_LLM);
         span.close(err);
         return err;
     }
@@ -333,4 +342,50 @@ isolated function generateLlmResponse(mistral:Client llmClient, int maxTokens, M
         span.close(err);
         return err;
     }
+}
+
+# Returns whether the model stopped generating because it reached the token limit.
+#
+# + choice - The chat completion choice
+# + return - `true` if the finish reason is `length` or `model_length`; otherwise `false`
+isolated function isTokenLimitReached(mistral:ChatCompletionChoice choice) returns boolean =>
+    choice.finishReason is "length"|"model_length";
+
+# Creates the error returned when a request to Mistral AI fails. The error message returned by
+# Mistral AI in the response body, if any, is included in the message.
+#
+# + err - The error returned by the Mistral AI client
+# + return - The `ai:LlmConnectionError` to return
+isolated function getLlmConnectionError(error err) returns ai:LlmConnectionError {
+    string? apiErrorMessage = getApiErrorMessage(err);
+    if apiErrorMessage is () {
+        return error ai:LlmConnectionError(CONNECTION_ERROR_MESSAGE, err);
+    }
+    return error ai:LlmConnectionError(string `${CONNECTION_ERROR_MESSAGE}: ${apiErrorMessage}`, err);
+}
+
+# Extracts the error message from the body of an error response from Mistral AI.
+#
+# + err - The error returned by the Mistral AI client
+# + return - The error message, or `()` if the error has no response body with a message
+isolated function getApiErrorMessage(error err) returns string? {
+    anydata|readonly body = err.detail()["body"];
+    json payload = ();
+    if body is string {
+        json|error parsedBody = body.fromJsonString();
+        if parsedBody is error {
+            return body.trim().length() > 0 ? body : ();
+        }
+        payload = parsedBody;
+    } else if body is json {
+        payload = body;
+    }
+    if payload !is map<json> {
+        return;
+    }
+    json message = payload["message"];
+    if message is string {
+        return message;
+    }
+    return message is () ? () : message.toJsonString();
 }
