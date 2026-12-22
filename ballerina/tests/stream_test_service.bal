@@ -159,6 +159,62 @@ service /llm on new http:Listener(8081) {
         ]);
     }
 
+    # Two parallel tool calls in one delta that both carry `index: 0`, which Mistral's
+    # schema allows because `index` defaults to 0. The second call continues in a
+    # later fragment that again has `index: 0` and no id.
+    #
+    # + return - The SSE response
+    resource function post sharedindextools/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({
+                "tool_calls": [
+                    {"index": 0, "id": "call00001", "function": {"name": "getWeather", "arguments": string `{"city":"CMB"}`}},
+                    {"index": 0, "id": "call00002", "function": {"name": "getTime", "arguments": string `{"zone":`}}
+                ]
+            }, ()),
+            chunkData({"tool_calls": [{"index": 0, "function": {"arguments": string `"IST"}`}}]}, ()),
+            chunkData({"tool_calls": [{"index": 1, "id": "call00003", "function": {"name": "getDate", "arguments": "{}"}}]}, ()),
+            chunkData({}, "tool_calls"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # A tool call whose arguments arrive as a JSON object rather than a string.
+    #
+    # + return - The SSE response
+    resource function post objectargstool/chat/completions() returns http:Response {
+        return sseResponse([
+            chunkData({
+                "tool_calls": [{"index": 0, "id": "call00001", "function": {"name": "getWeather", "arguments": {"city": "CMB"}}}]
+            }, ()),
+            chunkData({}, "tool_calls"),
+            DONE_SENTINEL
+        ]);
+    }
+
+    # Chunks from a Mistral-compatible endpoint that sends explicit `null`s for absent
+    # fields: `usage` on every non-final chunk, and the id, type and name of a tool-call
+    # continuation fragment.
+    #
+    # + return - The SSE response
+    resource function post nullfields/chat/completions() returns http:Response {
+        json[] chunks = [
+            {id: "c1", 'object: (), created: (), model: "m", usage: (),
+                choices: [{index: (), delta: {role: "assistant", content: "Hel"}, finish_reason: ()}]},
+            {id: "c1", model: "m", usage: (), choices: [{index: 0, delta: (), finish_reason: ()}]},
+            {id: "c1", model: "m", usage: (), choices: [{index: 0, delta: {content: [{'type: "text", text: "lo"},
+                {'type: (), text: (), thinking: ()}]}, finish_reason: ()}]},
+            {id: "c1", model: "m", usage: (), choices: [{index: 0, delta: {tool_calls: [{index: 0, id: "call00001",
+                'type: "function", 'function: {name: "getWeather", arguments: ()}}]}, finish_reason: ()}]},
+            {id: (), model: (), usage: (), choices: [{index: 0, delta: {tool_calls: [{index: 0, id: (), 'type: (),
+                'function: {name: (), arguments: string `{"city":"CMB"}`}}]}, finish_reason: ()}]},
+            {id: "c1", model: "m", choices: (), usage: {prompt_tokens: 5, completion_tokens: (), total_tokens: ()}},
+            {id: "c1", model: "m", usage: {prompt_tokens: 5, completion_tokens: 3, total_tokens: 8},
+                choices: [{index: 0, delta: {}, finish_reason: "tool_calls"}]}
+        ];
+        return sseResponse([...from json chunk in chunks select chunk.toJsonString(), DONE_SENTINEL]);
+    }
+
     # Two parallel tool calls whose arguments are split across events, interleaved by `index`.
     #
     # + return - The SSE response

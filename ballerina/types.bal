@@ -143,25 +143,25 @@ const FINISH_REASON_ERROR = "error";
 # A streamed chunk of a chat completion response (the `data` of one Server-Sent Event).
 type CompletionChunk record {
     # Unique identifier for the completion; the same across every chunk
-    string id?;
+    string? id?;
     # Object type, e.g. "chat.completion.chunk"
-    string 'object?;
+    string? 'object?;
     # Unix timestamp (seconds) of creation; the same across every chunk
-    int created?;
+    int? created?;
     # The model used to generate the completion
-    string model?;
+    string? model?;
     # The list of streamed choices
-    CompletionResponseStreamChoice[] choices = [];
+    CompletionResponseStreamChoice[]? choices = ();
     # Token usage statistics; populated on the final chunk
-    UsageInfo usage?;
+    UsageInfo? usage?;
 };
 
 # A single choice within a streamed completion chunk.
 type CompletionResponseStreamChoice record {
     # Index of the choice in the list of choices
-    int index = 0;
+    int? index = ();
     # The incremental message delta for this chunk
-    DeltaMessage delta = {};
+    DeltaMessage? delta = ();
     # Reason the model stopped generating tokens; `()` until the final chunk.
     # Kept as a `string` rather than an enum: an unrecognized value must degrade
     # to "unknown reason", not fail the chunk. See `mapFinishReason`.
@@ -194,32 +194,34 @@ type DeltaMessage record {
 # ignored, rather than failing the chunk it arrived in.
 type DeltaContentChunk record {
     # The kind of the fragment, e.g. "text" or "thinking"
-    string 'type?;
+    string? 'type?;
     # The text of a `text` fragment
-    string text?;
+    string? text?;
     # The nested fragments of a `thinking` fragment, themselves usually `text`
-    DeltaContentChunk[] thinking?;
+    DeltaContentChunk[]? thinking?;
 };
 
 # An incremental tool call delivered within a streamed delta. With parallel tool
 # calling, several tool calls stream concurrently, distinguished by `index`.
 type DeltaToolCall record {
     # Index used to correlate fragments of the same tool call across chunks
-    int index?;
+    int? index?;
     # Identifier of the tool call; only present on the first chunk of the call
-    string id?;
+    string? id?;
     # The type of the tool, e.g. "function"; only present on the first chunk
-    string 'type?;
+    string? 'type?;
     # The function being called
-    DeltaFunctionCall 'function?;
+    DeltaFunctionCall? 'function?;
 };
 
 # The function fragment of a streamed tool call.
 type DeltaFunctionCall record {
     # Name of the function to call; only present on the first chunk of the call
-    string name?;
-    # Incremental fragment of the function arguments, accumulated as a JSON string
-    string arguments?;
+    string? name?;
+    # Incremental fragment of the function arguments, accumulated as a JSON string.
+    # Mistral models arguments as a string or an object; an object is always a
+    # complete set of arguments.
+    string|map<json>? arguments?;
 };
 
 # Token usage statistics for the completion request. Only the three counts the
@@ -228,11 +230,11 @@ type DeltaFunctionCall record {
 # open rest field, where a shape change cannot break binding.
 type UsageInfo record {
     # Number of tokens in the prompt
-    int prompt_tokens?;
+    int? prompt_tokens?;
     # Number of tokens in the generated completion
-    int completion_tokens?;
+    int? completion_tokens?;
     # Total tokens used (prompt + completion)
-    int total_tokens?;
+    int? total_tokens?;
 };
 
 // ── Wire → normalized mapping ──────────────────────────────────────────────

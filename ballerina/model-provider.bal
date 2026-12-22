@@ -535,6 +535,8 @@ isolated function generateToolId() returns string {
 type StreamedToolCall record {|
     # The id of the call
     string? id = ();
+    # The id Mistral sent for the call, if any
+    string? wireId = ();
     # The name of the function to call
     string? name = ();
     # The argument fragments received so far, joined
@@ -565,6 +567,9 @@ class MistralChunkIterator {
     // Tool-call indexes handed out so far, so a call without an `index` gets one of its own.
     private int nextToolCallIndex = 0;
     private int lastToolCallIndex = -1;
+    // The index given to the latest call at each wire `index`. Mistral's schema defaults `index`
+    // to 0, so different calls can share one; a call keeps its wire index unless it is taken.
+    private final map<int> indexByWireIndex = {};
     // The tool calls seen so far, by index. Used to give a new call an id and, when
     // tracing, to record the calls on the span.
     private final map<StreamedToolCall> toolCalls = {};
@@ -644,10 +649,11 @@ class MistralChunkIterator {
                             wireChunk.message()}`, wireChunk));
             }
             self.recordResponseDetails(wireChunk);
-            if wireChunk.choices.length() == 0 {
+            CompletionResponseStreamChoice[]? choices = wireChunk.choices;
+            if choices is () || choices.length() == 0 {
                 continue;
             }
-            CompletionResponseStreamChoice choice = wireChunk.choices[0];
+            CompletionResponseStreamChoice choice = choices[0];
             string? rawFinishReason = choice.finish_reason;
             if rawFinishReason == FINISH_REASON_ERROR {
                 // The model aborted mid-generation. Ending normally here would report
@@ -742,7 +748,18 @@ class MistralChunkIterator {
         int index;
         int? wireIndex = wireToolCall?.index;
         if wireIndex is int {
-            index = wireIndex;
+            string wireKey = wireIndex.toString();
+            int? mapped = self.indexByWireIndex[wireKey];
+            StreamedToolCall? current = mapped is int ? self.toolCalls[mapped.toString()] : ();
+            string? currentWireId = current is StreamedToolCall ? current.wireId : ();
+            if mapped is int && (id is () || currentWireId is () || currentWireId == id) {
+                // Another fragment of the call at this wire index.
+                index = mapped;
+            } else {
+                // A new call: it keeps its wire index unless another call already has it.
+                index = mapped is () && !self.toolCalls.hasKey(wireKey) ? wireIndex : self.nextToolCallIndex;
+                self.indexByWireIndex[wireKey] = index;
+            }
         } else if id is string || self.lastToolCallIndex < 0 {
             // A call with an id but no index is a new call.
             index = self.nextToolCallIndex;
@@ -762,7 +779,7 @@ class MistralChunkIterator {
         if known is () {
             // The first fragment of a call: it must carry an id, so a later tool
             // result can be matched to it, as `chat` does.
-            call = {id: id ?: generateToolId()};
+            call = {id: id ?: generateToolId(), wireId: id};
             self.toolCalls[key] = call;
             toolCall.id = <string>call.id;
         } else {
@@ -778,7 +795,9 @@ class MistralChunkIterator {
                 toolCall.name = name;
                 call.name = name;
             }
-            string? arguments = fn?.arguments;
+            string|map<json>? wireArguments = fn?.arguments;
+            // Mistral may send the arguments as an object, which is always the whole set.
+            string? arguments = wireArguments is map<json> ? wireArguments.toJsonString() : wireArguments;
             if arguments is string && arguments.length() > 0 {
                 toolCall.arguments = arguments;
                 if self.recordOutput {

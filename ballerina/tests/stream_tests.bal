@@ -210,6 +210,38 @@ function testChatStreamInterleavedParallelToolCalls() returns error? {
 }
 
 @test:Config
+function testChatStreamToolCallsSharingAnIndex() returns error? {
+    // Different calls that share a wire `index` must not be merged into one.
+    StreamResult result = check chatStream("sharedindextools");
+    test:assertEquals(result.err, ());
+    map<ai:ToolCallChunk> calls = joinToolCalls(result.chunks);
+    test:assertEquals(calls, {
+        "0": {index: 0, id: "call00001", name: "getWeather", arguments: string `{"city":"CMB"}`},
+        "1": {index: 1, id: "call00002", name: "getTime", arguments: string `{"zone":"IST"}`},
+        "2": {index: 2, id: "call00003", name: "getDate", arguments: "{}"}
+    });
+}
+
+@test:Config
+function testChatStreamToolCallWithObjectArguments() returns error? {
+    StreamResult result = check chatStream("objectargstool");
+    test:assertEquals(result.err, ());
+    map<ai:ToolCallChunk> calls = joinToolCalls(result.chunks);
+    test:assertEquals(calls, {"0": {index: 0, id: "call00001", name: "getWeather", arguments: string `{"city":"CMB"}`}});
+}
+
+@test:Config
+function testChatStreamWithNullFields() returns error? {
+    // Explicit `null`s for absent fields must be read like missing ones.
+    StreamResult result = check chatStream("nullfields");
+    test:assertEquals(result.err, ());
+    test:assertEquals(joinContent(result.chunks), "Hello");
+    test:assertEquals(finalFinishReason(result.chunks), ai:TOOL_CALLS);
+    map<ai:ToolCallChunk> calls = joinToolCalls(result.chunks);
+    test:assertEquals(calls, {"0": {index: 0, id: "call00001", name: "getWeather", arguments: string `{"city":"CMB"}`}});
+}
+
+@test:Config
 function testChatStreamToolCallsWithoutIndex() returns error? {
     // Two calls in separate chunks, both without an `index`, must not share one.
     StreamResult result = check chatStream("unindexedtools");
